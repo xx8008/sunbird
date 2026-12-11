@@ -94,6 +94,7 @@ mod super_reactions;
 #[cfg(target_os = "linux")]
 mod titlebar;
 mod toolbar;
+mod unread_badge;
 mod user_link;
 mod user_panel;
 #[cfg(windows)]
@@ -497,6 +498,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       #[cfg(arm64_desktop)]
       feature("headers", || headers::arm64::install(&image, &ix));
    }
+   feature("unread_badge", || unread_badge::install(&image, &ix));
    feature("counts", || counts::install(&image, &ix));
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
    feature("folder_icons", || folder_icons::install(&image, &ix));

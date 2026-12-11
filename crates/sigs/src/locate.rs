@@ -6,6 +6,8 @@ pub mod abi;
 #[cfg(desktop_locators)]
 pub mod autocomplete;
 #[cfg(desktop_locators)]
+pub mod badge;
+#[cfg(desktop_locators)]
 pub mod call_idle;
 #[cfg(desktop_locators)]
 pub mod build_expiry;
@@ -1576,6 +1578,12 @@ pub const LOCATORS: &[Locator] = &[
          let found = counts::pending_counts(ix)?;
          hookable(ix, counts::home_badge(ix, &found)?.func)
       },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "unread badge",
+      families: DESKTOP,
+      run:      |ix| badge::unread_badge(ix).map(|patch| format!("{patch:x?}")),
    },
    #[cfg(desktop_locators)]
    Locator {
