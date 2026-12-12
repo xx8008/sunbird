@@ -6,18 +6,25 @@
 //! `can_copy_image` and `can_save` off and `hide_media_options` on, where an
 //! attachment has them the other way. The runtime hooks the function building
 //! it and turns them around once it returns. Where the three flags and the
-//! items sit is read from the two types' `Serialize`, which pass each field's
-//! address along with its name.
+//! items sit is read from the builder's own stores: the start's flags go in as
+//! one 2-byte `0x100`, and the item's run as a 4-byte `1` whose next two bytes
+//! are the copy and save flags. Builds that still serialize the two types
+//! (before 2.0.101321) name each field with its address, which must agree.
 
 use crate::{
    Found,
    index::{
       Func,
       Index,
+      Native,
       Op,
       Reg,
       Step,
       Value,
+      flow::{
+         self,
+         Val,
+      },
    },
 };
 
@@ -48,15 +55,23 @@ pub struct AvatarViewer {
 }
 
 pub fn avatar_viewer(ix: &Index<'_>) -> Found<AvatarViewer> {
-   let [copy, save] = fields(ix, ITEM_FIELD, [ITEM_FIELD, b"can_save"])?;
-   let [hide_options] = fields(ix, START_FIELD, [b"hide_media_options"])?;
-   if save != copy + 1 {
-      return Err(format!(
-         "ViewerItem keeps can_copy_image at +{copy:#x} and can_save at +{save:#x}"
-      ));
-   }
    let build = build(ix)?;
-   let items = items(ix, &build.flat_steps(), hide_options)?;
+   let steps = build.flat_steps();
+   let (hide_options, copy) = flags(ix, &steps)?;
+   let save = copy + 1;
+   // Builds that serialize the types name the fields, which the stores must
+   // match.
+   if let Ok([named_copy, named_save]) = fields(ix, ITEM_FIELD, [ITEM_FIELD, b"can_save"]) {
+      let [named_hide] = fields(ix, START_FIELD, [b"hide_media_options"])?;
+      if [named_copy, named_save, named_hide] != [copy, save, hide_options] {
+         return Err(format!(
+            "the builder's stores put copy, save and hide options at +{copy:#x}, +{save:#x} and \
+             +{hide_options:#x}, the types' Serialize at +{named_copy:#x}, +{named_save:#x} and \
+             +{named_hide:#x}"
+         ));
+      }
+   }
+   let items = items(ix, &steps, hide_options)?;
    crate::locate::entry_hookable(ix, build.start)?;
    Ok(AvatarViewer {
       build: build.start,
@@ -65,6 +80,68 @@ pub fn avatar_viewer(ix: &Index<'_>) -> Found<AvatarViewer> {
       copy,
       save,
    })
+}
+
+const RSI: Reg = 6;
+
+/// `ViewerStart::hide_media_options` and `ViewerItem::can_copy_image` from the
+/// builder's stores. The start's flags are one 2-byte store of `0x100`, the
+/// option flag its second byte. The item is built on the stack and copied to
+/// the heap by a call taking its address second or by `rep movs`, and its flags
+/// are one 4-byte store of `1` there, copying and saving its second and third
+/// bytes.
+fn flags(ix: &Index<'_>, steps: &[Step]) -> Found<(isize, isize)> {
+   let Some(source) = ix.isa.arg(1) else {
+      return Err("no argument registers".to_owned());
+   };
+   let mut starts = Vec::new();
+   let mut runs = Vec::new();
+   let mut copies = Vec::new();
+   flow::walk(ix.isa, steps, |_, step, regs| {
+      // x86 copies it inline with `rep movsb`, from `rsi`.
+      let from = match step.native {
+         Native::X86(iced_x86::Mnemonic::Movsb | iced_x86::Mnemonic::Movsq) => Some(RSI),
+         _ if flow::calls(step) => Some(source),
+         _ => None,
+      };
+      if let Some(from) = from
+         && let Val::Stack(at) = regs[usize::from(from)]
+      {
+         copies.push(at);
+      }
+      let Op::Store {
+         value,
+         base,
+         offset,
+         size,
+      } = step.op
+      else {
+         return;
+      };
+      match (flow::imm_of(value, regs), size) {
+         (Some(0x100), 2) => starts.push(offset + 1),
+         (Some(1), 4) => {
+            if let Val::Stack(at) = regs[usize::from(base)] {
+               runs.push(at + offset);
+            }
+         },
+         _ => {},
+      }
+   });
+   let [hide_options] = starts[..] else {
+      return Err(format!(
+         "{} stores of the start's flags, not 1",
+         starts.len()
+      ));
+   };
+   let [run] = runs[..] else {
+      return Err(format!("{} stores of the item's flags, not 1", runs.len()));
+   };
+   // The item is the closest copy below its flags.
+   let Some(item) = copies.into_iter().filter(|&at| at <= run).max() else {
+      return Err("no call copies the item".to_owned());
+   };
+   Ok((hide_options, run - item + 1))
 }
 
 /// The one function the `avatar_viewer` op calls that names its item
