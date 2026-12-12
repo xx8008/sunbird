@@ -30,6 +30,11 @@ use std::{
       self,
       Write,
    },
+   sync::LazyLock,
+   thread::{
+      Scope,
+      ScopedJoinHandle,
+   },
 };
 
 use misstep::{
@@ -242,6 +247,19 @@ fn explain(ix: &Index<'_>, addr: usize, base: usize) {
 /// access gate's title, which this test read before.
 const DESKTOP_GATE: &[u8] = b"discord_desktop_chat::";
 
+/// Locators of one `check`, each on its own thread, printed in the order they
+/// started.
+struct Checks<'scope, 'env> {
+   scope:   &'scope Scope<'scope, 'env>,
+   pending: Vec<(&'static str, ScopedJoinHandle<'scope, Found<String>>)>,
+}
+
+impl<'scope> Checks<'scope, '_> {
+   fn report(&mut self, name: &'static str, run: impl FnOnce() -> Found<String> + Send + 'scope) {
+      self.pending.push((name, self.scope.spawn(run)));
+   }
+}
+
 /// Runs every locator for `machine` and prints what each found.
 #[expect(clippy::too_many_lines, reason = "one report per locator")]
 fn check(
@@ -251,394 +269,365 @@ fn check(
    machine: Machine,
    macho: bool,
 ) -> misstep::Result<()> {
-   let mut missed = 0;
-   let mut report = |name: &str, found: Found<String>| {
-      match found {
-         Ok(detail) => println!("ok    {name:<20} {detail}"),
-         Err(why) => {
-            missed += 1;
-            println!("MISS  {name:<20} {why}");
-         },
-      }
-   };
    let at = |addr: usize| format!("{addr:#x}");
-   let registry = ix.registry();
-   report(
-      "gateway registry",
-      registry
+   let http = LazyLock::new(|| locate::http::http_transport(ix));
+   let gpui = LazyLock::new(|| locate::gpui::gpui(ix));
+   let layouts = LazyLock::new(|| {
+      gpui
          .as_ref()
-         .map(|registry| format!("{} events", registry.iter().count()))
-         .map_err(Clone::clone),
-   );
-   report(
-      "handler ok word",
-      registry
-         .as_ref()
-         .map_err(Clone::clone)
-         .and_then(|registry| registry.ok_word(image, ix.isa))
-         .map(|word| format!("{word:#x}")),
-   );
-   match machine {
-      Machine::X86_64 => {
-         let abi = x86::Abi::of(image);
-         if abi == x86::Abi::Win64 {
-            report(
-               "Windows restart",
-               locate::windows_restart_script(image).map(at),
-            );
-         }
-         if macho {
-            report(
-               "relaunch",
-               locate::macos::relaunch(ix).map(|found| format!("{found:x?}")),
-            );
-         }
-         let http = locate::http::http_transport(ix);
-         report(
-            "http transport",
-            http.as_ref().map_err(Clone::clone).and_then(|http| {
-               locate::entry_moved(image, http.send_fn)
-                  .map(|_| format!("{} request {:x?}", at(http.send_fn), http.request))
-            }),
-         );
-         report(
-            "http responses",
-            http.as_ref().map_err(Clone::clone).and_then(|http| {
-               http
-                  .response
-                  .clone()
-                  .map(|layout| format!("{} {layout:x?}", at(http.poll_fn)))
-                  .map_err(|err| format!("{} {err}", at(http.poll_fn)))
-            }),
-         );
-         report(
-            "plugin requests",
-            http
-               .as_ref()
-               .map_err(Clone::clone)
-               .and_then(|http| locate::http::plugin_requests(ix, http))
-               .map(|found| format!("{found:x?}")),
-         );
-         report(
-            "gateway send",
-            locate::gateway::send(ix).map(|gw| {
-               format!(
-                  "{} ({} slots, ok {:#x})",
-                  at(gw.start_send_fn),
-                  gw.start_send_slots.len(),
-                  gw.ok_tag
-               )
-            }),
-         );
-         report(
-            "dispatch observers",
-            locate::gateway::dispatch_observers(ix)
-               .map(|obs| format!("register {}, lock {:#x}", at(obs.register), obs.lock)),
-         );
-         report(
-            "host allocator",
-            match http
-               .as_ref()
-               .ok()
-               .map(|http| (http.host_alloc, http.host_dealloc))
-            {
-               Some((Some(alloc), Some(dealloc))) => {
-                  Ok(format!("alloc {}, dealloc {}", at(alloc), at(dealloc)))
-               },
-               Some((alloc, dealloc)) => {
-                  Err(format!(
-                     "alloc {}, dealloc {}",
-                     alloc.map_or_else(|| "missing".to_owned(), at),
-                     dealloc.map_or_else(|| "missing".to_owned(), at)
-                  ))
-               },
-               None => Err("no http transport".to_owned()),
-            },
-         );
-         report("access enforced", locate::access_enforced(ix).map(|func| at(func.start)));
-         if abi == x86::Abi::SysV && !macho {
-            report(
-               "va scaler lookup",
-               locate::video::va_scaler(ix).map(|skip| at(skip.site)),
-            );
-         }
-         let gpui = locate::gpui::gpui(ix);
-         let layouts = gpui
+         .map_err(|_| "needs the GPUI builders".to_owned())
+         .and_then(|gpui| locate::gpui_layout::gpui_layouts(ix, gpui))
+   });
+   let header = LazyLock::new(|| locate::header::message_header(ix));
+   let missed = std::thread::scope(|scope| {
+      let mut checks = Checks {
+         scope,
+         pending: Vec::new(),
+      };
+      checks.report("gateway registry", || {
+         ix.registry()
             .as_ref()
-            .map_err(|_| "needs the builders".to_owned())
-            .and_then(|gpui| locate::gpui_layout::gpui_layouts(ix, gpui));
-         report(
-            "gpui layouts",
-            layouts
-               .as_ref()
-               .map(|l| format!("{:x?} {:x?} {:x?}", l.div, l.switch, l.button))
-               .map_err(Clone::clone),
-         );
-         report(
-            "style offsets",
-            layouts
-               .as_ref()
-               .map(|l| format!("{:x?}", l.style))
-               .map_err(|_| "needs the layouts".to_owned()),
-         );
-         report(
-            "hover style",
-            gpui.as_ref()
-               .ok()
-               .zip(layouts.as_ref().ok())
-               .ok_or_else(|| "needs the GPUI builders and layouts".to_owned())
-               .and_then(|(gpui, layout)| locate::gpui::hover_style(ix, gpui, layout))
-               .map(|hover| {
-                  let init = hover.default.map_or_else(|| "inlined".to_owned(), at);
-                  format!("slot +{:#x}, initializer {init}", hover.slot)
-               }),
-         );
-         report(
-            "img builders",
-            layouts
-               .as_ref()
-               .map_err(|_| "needs the layouts".to_owned())
-               .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
-               .map(|img| format!("{img:x?}")),
-         );
-         report(
-            "icon names",
-            locate::menu::icon_names(image).map(|names| format!("{} names", names.len())),
-         );
-         report(
-            "native modal",
-            gpui
-               .as_ref()
-               .map_err(|_| "needs the builders".to_owned())
-               .and_then(|gpui| {
-                  let layouts = layouts
-                     .as_ref()
-                     .map_err(|_| "needs the layouts".to_owned())?;
-                  locate::modal::modal(ix, gpui.div_into_any, &layouts.div)
+            .map(|registry| format!("{} events", registry.iter().count()))
+            .map_err(Clone::clone)
+      });
+      checks.report("handler ok word", || {
+         ix.registry()
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|registry| registry.ok_word(image, ix.isa))
+            .map(|word| format!("{word:#x}"))
+      });
+      match machine {
+         Machine::X86_64 => {
+            let abi = x86::Abi::of(image);
+            if abi == x86::Abi::Win64 {
+               checks.report("Windows restart", || {
+                  locate::windows_restart_script(image).map(at)
+               });
+            }
+            if macho {
+               checks.report("relaunch", || {
+                  locate::macos::relaunch(ix).map(|found| format!("{found:x?}"))
+               });
+            }
+            checks.report("http transport", || {
+               http.as_ref().map_err(Clone::clone).and_then(|http| {
+                  locate::entry_moved(image, http.send_fn)
+                     .map(|_| format!("{} request {:x?}", at(http.send_fn), http.request))
                })
-               .map(|found| modal_line(&found)),
-         );
-         let header = locate::header::message_header(ix);
-         report(
-            "header name style",
-            header
-               .as_ref()
-               .map_err(|_| "needs the message header".to_owned())
-               .and_then(|header| locate::header::name_style(ix, header))
-               .map(|style| {
+            });
+            checks.report("http responses", || {
+               http.as_ref().map_err(Clone::clone).and_then(|http| {
+                  http
+                     .response
+                     .clone()
+                     .map(|layout| format!("{} {layout:x?}", at(http.poll_fn)))
+                     .map_err(|err| format!("{} {err}", at(http.poll_fn)))
+               })
+            });
+            checks.report("plugin requests", || {
+               http
+                  .as_ref()
+                  .map_err(Clone::clone)
+                  .and_then(|http| locate::http::plugin_requests(ix, http))
+                  .map(|found| format!("{found:x?}"))
+            });
+            checks.report("gateway send", || {
+               locate::gateway::send(ix).map(|gw| {
                   format!(
-                     "typography {} style {:#x}, scale {}, line_height {} {}px",
-                     at(style.typography),
-                     style.style,
-                     at(style.scale),
-                     at(style.line_height),
-                     style.height
+                     "{} ({} slots, ok {:#x})",
+                     at(gw.start_send_fn),
+                     gw.start_send_slots.len(),
+                     gw.ok_tag
                   )
-               }),
-         );
-      },
-      // Desktop Phoenix built for arm64, on macOS or Linux.
-      Machine::Aarch64 if !image.find_data(DESKTOP_GATE).is_empty() => {
-         // macOS re-execs itself with its malloc settings; Linux doesn't.
-         if macho {
-            report(
-               "malloc re-exec",
-               image
-                  .find_data(phoenix_sigs::MACOS_REEXEC.as_bytes())
-                  .first()
-                  .map(|&found| at(found))
-                  .ok_or_else(|| "the loader waits for a re-exec this build never does".to_owned()),
-            );
-            report(
-               "malloc settings",
-               image
-                  .find_data(phoenix_sigs::MACOS_MALLOC.as_bytes())
-                  .first()
-                  .map(|&found| at(found))
-                  .ok_or_else(|| "the loader can't tell a launch that never re-execs".to_owned()),
-            );
-         }
-         let http = locate::http::http_transport(ix);
-         report(
-            "http transport",
-            http.as_ref().map_err(Clone::clone).map(|http| {
-               format!(
-                  "send {} ({} slots), poll {} ({} slots), request {:x?}",
-                  at(http.send_fn),
-                  http.send_slots.len(),
-                  at(http.poll_fn),
-                  http.poll_slots.len(),
-                  http.request
-               )
-            }),
-         );
-         report(
-            "http responses",
-            http.as_ref().map_err(Clone::clone).and_then(|http| {
-               http
-                  .response
-                  .clone()
-                  .map(|layout| format!("{} {layout:x?}", at(http.poll_fn)))
-                  .map_err(|err| format!("{} {err}", at(http.poll_fn)))
-            }),
-         );
-         report(
-            "plugin requests",
-            http
-               .as_ref()
-               .map_err(Clone::clone)
-               .and_then(|http| locate::http::plugin_requests(ix, http))
-               .map(|found| format!("{found:x?}")),
-         );
-         report(
-            "gateway send",
-            locate::gateway::send(ix).map(|gw| {
-               format!(
-                  "{} ({} slots, ok {:#x})",
-                  at(gw.start_send_fn),
-                  gw.start_send_slots.len(),
-                  gw.ok_tag
-               )
-            }),
-         );
-         report(
-            "dispatch observers",
-            locate::gateway::dispatch_observers(ix)
-               .map(|obs| format!("register {}, lock {:#x}", at(obs.register), obs.lock)),
-         );
-         let gpui = locate::gpui::gpui(ix);
-         report(
-            "host allocator",
-            gpui
-               .as_ref()
-               .map_err(|_| "needs gpui builders".to_owned())
-               .and_then(|gpui| locate::http::host_allocator(ix, gpui.alloc_or_oom))
-               .map(|(alloc, dealloc)| format!("alloc {}, dealloc {}", at(alloc), at(dealloc))),
-         );
-         let gpui_layout = gpui
-            .as_ref()
-            .map_err(|_| "needs gpui builders".to_owned())
-            .and_then(|gpui| locate::gpui_layout::gpui_layouts(ix, gpui));
-         report(
-            "gpui layouts",
-            gpui_layout
-               .as_ref()
-               .map(|layout| format!("{layout:x?}"))
-               .map_err(Clone::clone),
-         );
-         report(
-            "scale fade",
-            locate::scale_fade::scale_fade(ix).map(|sf| {
-               format!(
-                  "{} (loc {}) {:x?}",
-                  at(sf.into_any),
-                  sf.caller_loc.map_or_else(|| "none".to_owned(), at),
-                  sf.layout
-               )
-            }),
-         );
-         report(
-            "native modal",
-            gpui
-               .as_ref()
-               .map_err(|_| "needs gpui builders".to_owned())
-               .and_then(|gpui| {
-                  let layout = gpui_layout
-                     .as_ref()
-                     .map_err(|_| "needs gpui layouts".to_owned())?;
-                  locate::modal::modal(ix, gpui.div_into_any, &layout.div)
                })
-               .map(|found| modal_line(&found)),
-         );
-         report(
-            "img builders",
-            gpui_layout
-               .as_ref()
-               .map_err(|_| "needs gpui layouts".to_owned())
-               .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
-               .map(|img| format!("{img:x?}")),
-         );
-         report(
-            "mouse down",
-            gpui_layout
-               .as_ref()
-               .map_err(|_| "needs gpui layouts".to_owned())
-               .and_then(|layout| locate::modal::dismiss(ix, &layout.div))
-               .map(|dismiss| format!("{dismiss:x?}")),
-         );
-         report(
-            "access enforced",
-            phoenix_sigs::locate::access_enforced(ix).map(|func| at(func.start)),
-         );
-         if macho {
-            report(
-               "pages under frame",
-               locate::macos::pages_under_frame(ix).map(at),
-            );
-            report(
-               "relaunch",
-               locate::macos::relaunch(ix).map(|found| format!("{found:x?}")),
-            );
-         } else if image.format != Format::Pe {
-            report(
-               "va scaler",
-               locate::video::va_scaler(ix).map(|skip| at(skip.site)),
-            );
-         }
-      },
-      Machine::Aarch64 if macho => {
-         report(
-            "guest bridge",
-            ios::bridge(image).map(|bridge| {
-               format!(
-                  "{:#x}, vtable {:#x}, dispatch at +{:#x}, host vtable {:#x}",
-                  bridge.call, bridge.vtable, bridge.dispatch, bridge.host_vtable
-               )
-            }),
-         );
-         let names = ["Networking.request", "@http", "headers"];
-         report("host names", match ios::host_names(image, &names)[..] {
-            [Some(request), Some(http), Some(headers)] => {
-               Ok(format!(
-                  "request {request}, @http {http}, headers {headers}"
-               ))
-            },
-            ref numbers => Err(format!("{names:?} read as {numbers:?}")),
+            });
+            checks.report("dispatch observers", || {
+               locate::gateway::dispatch_observers(ix)
+                  .map(|obs| format!("register {}, lock {:#x}", at(obs.register), obs.lock))
+            });
+            checks.report("host allocator", || {
+               match http
+                  .as_ref()
+                  .ok()
+                  .map(|http| (http.host_alloc, http.host_dealloc))
+               {
+                  Some((Some(alloc), Some(dealloc))) => {
+                     Ok(format!("alloc {}, dealloc {}", at(alloc), at(dealloc)))
+                  },
+                  Some((alloc, dealloc)) => {
+                     Err(format!(
+                        "alloc {}, dealloc {}",
+                        alloc.map_or_else(|| "missing".to_owned(), at),
+                        dealloc.map_or_else(|| "missing".to_owned(), at)
+                     ))
+                  },
+                  None => Err("no http transport".to_owned()),
+               }
+            });
+            checks.report("access enforced", || {
+               locate::access_enforced(ix).map(|func| at(func.start))
+            });
+            if abi == x86::Abi::SysV && !macho {
+               checks.report("va scaler lookup", || {
+                  locate::video::va_scaler(ix).map(|skip| at(skip.site))
+               });
+            }
+            checks.report("gpui layouts", || {
+               layouts
+                  .as_ref()
+                  .map(|l| format!("{:x?} {:x?} {:x?}", l.div, l.switch, l.button))
+                  .map_err(Clone::clone)
+            });
+            checks.report("style offsets", || {
+               layouts
+                  .as_ref()
+                  .map(|l| format!("{:x?}", l.style))
+                  .map_err(|_| "needs the layouts".to_owned())
+            });
+            checks.report("hover style", || {
+               gpui
+                  .as_ref()
+                  .ok()
+                  .zip(layouts.as_ref().ok())
+                  .ok_or_else(|| "needs the GPUI builders and layouts".to_owned())
+                  .and_then(|(gpui, layout)| locate::gpui::hover_style(ix, gpui, layout))
+                  .map(|hover| {
+                     let init = hover.default.map_or_else(|| "inlined".to_owned(), at);
+                     format!("slot +{:#x}, initializer {init}", hover.slot)
+                  })
+            });
+            checks.report("img builders", || {
+               layouts
+                  .as_ref()
+                  .map_err(|_| "needs the layouts".to_owned())
+                  .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
+                  .map(|img| format!("{img:x?}"))
+            });
+            checks.report("icon names", || {
+               locate::menu::icon_names(image).map(|names| format!("{} names", names.len()))
+            });
+            checks.report("native modal", || {
+               gpui
+                  .as_ref()
+                  .map_err(|_| "needs the builders".to_owned())
+                  .and_then(|gpui| {
+                     let layout = layouts
+                        .as_ref()
+                        .map_err(|_| "needs the layouts".to_owned())?;
+                     locate::modal::modal(ix, gpui.div_into_any, &layout.div)
+                  })
+                  .map(|found| modal_line(&found))
+            });
+            checks.report("header name style", || {
+               header
+                  .as_ref()
+                  .map_err(|_| "needs the message header".to_owned())
+                  .and_then(|header| locate::header::name_style(ix, header))
+                  .map(|style| {
+                     format!(
+                        "typography {} style {:#x}, scale {}, line_height {} {}px",
+                        at(style.typography),
+                        style.style,
+                        at(style.scale),
+                        at(style.line_height),
+                        style.height
+                     )
+                  })
+            });
+         },
+         // Desktop Phoenix built for arm64, on macOS or Linux.
+         Machine::Aarch64 if !image.find_data(DESKTOP_GATE).is_empty() => {
+            // macOS re-execs itself with its malloc settings; Linux doesn't.
+            if macho {
+               checks.report("malloc re-exec", || {
+                  image
+                     .find_data(phoenix_sigs::MACOS_REEXEC.as_bytes())
+                     .first()
+                     .map(|&found| at(found))
+                     .ok_or_else(|| {
+                        "the loader waits for a re-exec this build never does".to_owned()
+                     })
+               });
+               checks.report("malloc settings", || {
+                  image
+                     .find_data(phoenix_sigs::MACOS_MALLOC.as_bytes())
+                     .first()
+                     .map(|&found| at(found))
+                     .ok_or_else(|| "the loader can't tell a launch that never re-execs".to_owned())
+               });
+            }
+            checks.report("http transport", || {
+               http.as_ref().map_err(Clone::clone).map(|http| {
+                  format!(
+                     "send {} ({} slots), poll {} ({} slots), request {:x?}",
+                     at(http.send_fn),
+                     http.send_slots.len(),
+                     at(http.poll_fn),
+                     http.poll_slots.len(),
+                     http.request
+                  )
+               })
+            });
+            checks.report("http responses", || {
+               http.as_ref().map_err(Clone::clone).and_then(|http| {
+                  http
+                     .response
+                     .clone()
+                     .map(|layout| format!("{} {layout:x?}", at(http.poll_fn)))
+                     .map_err(|err| format!("{} {err}", at(http.poll_fn)))
+               })
+            });
+            checks.report("plugin requests", || {
+               http
+                  .as_ref()
+                  .map_err(Clone::clone)
+                  .and_then(|http| locate::http::plugin_requests(ix, http))
+                  .map(|found| format!("{found:x?}"))
+            });
+            checks.report("gateway send", || {
+               locate::gateway::send(ix).map(|gw| {
+                  format!(
+                     "{} ({} slots, ok {:#x})",
+                     at(gw.start_send_fn),
+                     gw.start_send_slots.len(),
+                     gw.ok_tag
+                  )
+               })
+            });
+            checks.report("dispatch observers", || {
+               locate::gateway::dispatch_observers(ix)
+                  .map(|obs| format!("register {}, lock {:#x}", at(obs.register), obs.lock))
+            });
+            checks.report("host allocator", || {
+               gpui
+                  .as_ref()
+                  .map_err(|_| "needs gpui builders".to_owned())
+                  .and_then(|gpui| locate::http::host_allocator(ix, gpui.alloc_or_oom))
+                  .map(|(alloc, dealloc)| format!("alloc {}, dealloc {}", at(alloc), at(dealloc)))
+            });
+            checks.report("gpui layouts", || {
+               layouts
+                  .as_ref()
+                  .map(|layout| format!("{layout:x?}"))
+                  .map_err(Clone::clone)
+            });
+            checks.report("scale fade", || {
+               locate::scale_fade::scale_fade(ix).map(|sf| {
+                  format!(
+                     "{} (loc {}) {:x?}",
+                     at(sf.into_any),
+                     sf.caller_loc.map_or_else(|| "none".to_owned(), at),
+                     sf.layout
+                  )
+               })
+            });
+            checks.report("native modal", || {
+               gpui
+                  .as_ref()
+                  .map_err(|_| "needs gpui builders".to_owned())
+                  .and_then(|gpui| {
+                     let layout = layouts
+                        .as_ref()
+                        .map_err(|_| "needs gpui layouts".to_owned())?;
+                     locate::modal::modal(ix, gpui.div_into_any, &layout.div)
+                  })
+                  .map(|found| modal_line(&found))
+            });
+            checks.report("img builders", || {
+               layouts
+                  .as_ref()
+                  .map_err(|_| "needs gpui layouts".to_owned())
+                  .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
+                  .map(|img| format!("{img:x?}"))
+            });
+            checks.report("mouse down", || {
+               layouts
+                  .as_ref()
+                  .map_err(|_| "needs gpui layouts".to_owned())
+                  .and_then(|layout| locate::modal::dismiss(ix, &layout.div))
+                  .map(|dismiss| format!("{dismiss:x?}"))
+            });
+            checks.report("access enforced", || {
+               phoenix_sigs::locate::access_enforced(ix).map(|func| at(func.start))
+            });
+            if macho {
+               checks.report("pages under frame", || {
+                  locate::macos::pages_under_frame(ix).map(at)
+               });
+               checks.report("relaunch", || {
+                  locate::macos::relaunch(ix).map(|found| format!("{found:x?}"))
+               });
+            } else if image.format != Format::Pe {
+               checks.report("va scaler", || {
+                  locate::video::va_scaler(ix).map(|skip| at(skip.site))
+               });
+            }
+         },
+         Machine::Aarch64 if macho => {
+            checks.report("guest bridge", || {
+               ios::bridge(image).map(|bridge| {
+                  format!(
+                     "{:#x}, vtable {:#x}, dispatch at +{:#x}, host vtable {:#x}",
+                     bridge.call, bridge.vtable, bridge.dispatch, bridge.host_vtable
+                  )
+               })
+            });
+            let names = ["Networking.request", "@http", "headers"];
+            checks.report("host names", move || {
+               match ios::host_names(image, &names)[..] {
+                  [Some(request), Some(http), Some(headers)] => {
+                     Ok(format!(
+                        "request {request}, @http {http}, headers {headers}"
+                     ))
+                  },
+                  ref numbers => Err(format!("{names:?} read as {numbers:?}")),
+               }
+            });
+            checks.report("access gate", || {
+               locate::mobile::access_gate(ix)
+                  .map(|[first, second]| format!("{first:#x}, {second:#x}"))
+            });
+            checks.report("build expiry", || {
+               locate::mobile::build_expiry(ix).map(|check| format!("{check:#x}"))
+            });
+         },
+         Machine::Aarch64 | Machine::Arm => {},
+      }
+      if family == Family::Desktop && !macho && image.pdata.is_none() {
+         checks.report("wayland frame", || {
+            locate::wayland_frame(ix).map(|found| format!("{found:x?}"))
          });
-         report(
-            "access gate",
-            locate::mobile::access_gate(ix)
-               .map(|[first, second]| format!("{first:#x}, {second:#x}")),
-         );
-         report(
-            "build expiry",
-            locate::mobile::build_expiry(ix).map(|check| format!("{check:#x}")),
-         );
-      },
-      Machine::Aarch64 | Machine::Arm => {},
-   }
-   if family == Family::Desktop && !macho && image.pdata.is_none() {
-      report(
-         "wayland frame",
-         locate::wayland_frame(ix).map(|found| format!("{found:x?}")),
-      );
-      report(
-         "primary display",
-         locate::linux_primary_display(ix).map(|found| format!("{found:x?}")),
-      );
-   }
-   for locator in LOCATORS
-      .iter()
-      .filter(|locator| locator.families.contains(&family))
-   {
-      report(locator.name, (locator.run)(ix));
-   }
-   if family == Family::Mobile {
-      report(
-         "color slot list",
-         mobile_theme::color_tables(ix).and_then(|found| fits(ix, &found)),
-      );
-   }
+         checks.report("primary display", || {
+            locate::linux_primary_display(ix).map(|found| format!("{found:x?}"))
+         });
+      }
+      for locator in LOCATORS
+         .iter()
+         .filter(|locator| locator.families.contains(&family))
+      {
+         checks.report(locator.name, || (locator.run)(ix));
+      }
+      if family == Family::Mobile {
+         checks.report("color slot list", || {
+            mobile_theme::color_tables(ix).and_then(|found| fits(ix, &found))
+         });
+      }
+      let mut missed = 0;
+      for (name, handle) in checks.pending {
+         let found = handle
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+         match found {
+            Ok(detail) => println!("ok    {name:<20} {detail}"),
+            Err(why) => {
+               missed += 1;
+               println!("MISS  {name:<20} {why}");
+            },
+         }
+      }
+      missed
+   });
    if missed > 0 {
       return Err(misstep::Report::msg(format!(
          "{missed} locators missed this build"
