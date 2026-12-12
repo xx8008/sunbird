@@ -837,8 +837,9 @@ impl Discord {
    }
 }
 
-/// Message ids count up from here, clear of [`FIRST`]'s.
-const FIRST_SAID: u64 = 2_000_000;
+/// Message ids count up from here, clear of [`FIRST`]'s: the snowflake of 2026's first
+/// millisecond, since the arm64 clients draw decorations only on ids past 32 bits.
+const FIRST_SAID: u64 = 347_155_200_000 << 22;
 
 /// When everything this Discord holds was made.
 const STAMP: &str = "2026-01-01T00:00:00.000000+00:00";

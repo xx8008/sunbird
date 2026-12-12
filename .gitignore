@@ -76,6 +76,8 @@
 !nix/
 !nix/*.nix
 !nix/*.nu
+!nix/live-windows/
+!nix/live-windows/*
 
 !plugins/
 !plugins/*/

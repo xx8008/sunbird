@@ -42,8 +42,9 @@ use crate::{
    },
 };
 
-/// How long a client gets from its start to having the account signed in.
-const START: Duration = Duration::from_secs(180);
+/// How long a client gets from its start to having the account signed in. Windows under QEMU
+/// took 150 seconds to its first window, most of it the loader's first locator scan.
+const START: Duration = Duration::from_secs(if cfg!(windows) { 360 } else { 180 });
 /// How long the client gets to take in an event or a link.
 const TAKEN: Duration = Duration::from_secs(20);
 /// How long the client gets to draw a channel a link opened.

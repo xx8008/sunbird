@@ -82,6 +82,7 @@ let
       done
       touch "$out"
     '';
+  tls = import ./live-tls.nix { inherit pkgs; };
   pins = lib.importJSON ../web/discord.json;
   package =
     name: pin:
@@ -197,6 +198,22 @@ let
   loader = craneNightly.buildPackage (
     loaderArgs // { cargoArtifacts = craneNightly.buildDepsOnly loaderArgs; }
   );
+  windowsHarness = craneStable.buildPackage (
+    windowsTest
+    // {
+      cargoArtifacts = windowsTestDeps;
+      cargoExtraArgs = "--locked -p plugin-harness";
+      doCheck = false;
+    }
+  );
+  windowsLoader = craneStable.buildPackage (
+    windowsTest
+    // {
+      cargoArtifacts = windowsTestDeps;
+      cargoExtraArgs = "--locked -p phoenix-loader -p phoenix-inject";
+      doCheck = false;
+    }
+  );
 in
 androidChecks
 // desktopLocators
@@ -209,9 +226,22 @@ androidChecks
       harness
       loader
       plugins
+      tls
       ;
     distro = package "linux-x86_64" pins.distros."linux-x86_64";
     inherit (pins.distros."linux-x86_64") version;
+  };
+  live-windows-x86_64 = import ./live-windows.nix {
+    inherit
+      pkgs
+      harness
+      windowsHarness
+      windowsLoader
+      plugins
+      tls
+      ;
+    distro = package "windows-x86_64" pins.distros."windows-x86_64";
+    inherit (pins.distros."windows-x86_64") version;
   };
 }
 // {
@@ -287,21 +317,7 @@ androidChecks
     }
   );
 
-  windows-harness = craneStable.buildPackage (
-    windowsTest
-    // {
-      cargoArtifacts = windowsTestDeps;
-      cargoExtraArgs = "--locked -p plugin-harness";
-      doCheck = false;
-    }
-  );
+  windows-harness = windowsHarness;
 
-  windows-build = craneStable.buildPackage (
-    windowsTest
-    // {
-      cargoArtifacts = windowsTestDeps;
-      cargoExtraArgs = "--locked -p phoenix-loader -p phoenix-inject";
-      doCheck = false;
-    }
-  );
+  windows-build = windowsLoader;
 }
