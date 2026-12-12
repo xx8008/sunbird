@@ -85,7 +85,6 @@ pkgs.testers.runNixOSTest {
 
     time.timeZone = "UTC";
     hardware.graphics.enable = true;
-    services.gnome.gnome-keyring.enable = true;
     users.users.alice = {
       isNormalUser = true;
       uid = 1000;
