@@ -554,7 +554,9 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
    const SMALL: usize = 0x400;
    const DEPTH: usize = 3;
    let input = ix.isa.slot_arg(0).ok_or("ISA has no input register")?;
-   let first = ix.isa.arg(0).ok_or("ISA has no argument registers")?;
+   let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Err("ISA has no argument registers".to_owned());
+   };
    let (Some(value), Some(len)) = (ix.isa.slot_arg(1), ix.isa.slot_arg(2)) else {
       return Err("ISA has no setter argument registers".to_owned());
    };
@@ -563,15 +565,27 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
    let head = &steps[..steps.len().min(HEAD)];
    let mut message = None;
    let mut cloned = None;
+   // From build 101557 the field holds the message's address, which the
+   // builder clones into a slot of its own.
+   let mut into_slot = false;
    let mut loaded = Vec::new();
    let mut index = 0;
    flow::follow(ix.isa, head, input, |step, holds| {
       let at = index;
       index += 1;
       let fields = 0x20..0x400;
+      let by_address = matches!(step.op, Op::Load { .. });
       match step.op {
          Op::Offset { reg, base, offset }
-            if reg == first && holds(base) && fields.contains(&offset) && message.is_none() =>
+         | Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } if reg == (if by_address { second } else { first })
+            && holds(base)
+            && fields.contains(&offset)
+            && message.is_none() =>
          {
             cloned = head[at + 1..]
                .iter()
@@ -579,6 +593,7 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
                .position(flow::calls)
                .map(|call| at + 1 + call);
             message = cloned.map(|_| offset);
+            into_slot = by_address;
          },
          Op::Load {
             base,
@@ -607,10 +622,16 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
       .ok_or("MessageContextMenu id loads not found")?;
 
    let cloned = cloned.ok_or("MessageContextMenu message clone not found")?;
-   let message_channel_offset = message_channel_offset(ix, &steps[cloned + 1..])
+   let regs = regs_of(ix, &steps);
+   let (from, holder) = if into_slot {
+      moved_clone(ix, &steps, &regs, cloned)
+         .ok_or("MessageContextMenu message clone's copy not found")?
+   } else {
+      (cloned + 1, ix.isa.ret())
+   };
+   let message_channel_offset = message_channel_offset(ix, &steps[from..], holder)
       .ok_or("MessageContextMenu channel_id offset not found")?;
 
-   let regs = regs_of(ix, &steps);
    let calls = call_steps(&steps);
    let id_calls = calls.iter().filter_map(|&(at, callee)| {
       let named = matches!(regs[at][usize::from(value)], Val::Addr(_))
@@ -618,10 +639,11 @@ fn menu_from(ix: &Index<'_>, build: Func<'_>) -> Found<MessageMenu> {
       named.then_some(callee)
    });
    let with_id = most_common(id_calls, 3).ok_or("MenuItem::with_id not found")?;
-   // `with_icon` keeps the icon as a `u16` first thing.
+   // `with_icon` keeps the icon as a `u16` first thing, from build 101557
+   // after picking the item variant's slot for it.
    let stores_icon = |callee: usize| {
       ix.func(callee).is_ok_and(|func| {
-         func.flat_steps().iter().take(8).any(|step| {
+         func.flat_steps().iter().take(16).any(|step| {
             matches!(step.op, Op::Store {
                value: Value::Reg(stored),
                size: 2,
@@ -821,9 +843,9 @@ fn call_steps(steps: &[Step]) -> Vec<(usize, usize)> {
 /// into its second argument right at its head and calls with it, as the
 /// permission check's channel lookup does.
 #[cfg(desktop_locators)]
-fn message_channel_offset(ix: &Index<'_>, after: &[Step]) -> Option<isize> {
+fn message_channel_offset(ix: &Index<'_>, after: &[Step], holder: Reg) -> Option<isize> {
    let mut passed = Vec::new();
-   flow::follow(ix.isa, after, ix.isa.ret(), |step, holds| {
+   flow::follow(ix.isa, after, holder, |step, holds| {
       if let Op::Call(callee) = step.op {
          passed.extend(holding_args(ix, holds).into_iter().map(|arg| (callee, arg)));
       }
@@ -831,6 +853,37 @@ fn message_channel_offset(ix: &Index<'_>, after: &[Step]) -> Option<isize> {
    passed
       .into_iter()
       .find_map(|(callee, arg)| channel_lookup(ix, callee, arg, 2))
+}
+
+/// Where the builder copies the message it cloned into the stack slot its
+/// call at `steps[cloned]` was handed: `(step, register)` with the register
+/// holding the copy's address from that step on, the first argument of the
+/// next call reading the slot, moved there from a callee-saved register.
+#[cfg(desktop_locators)]
+fn moved_clone(
+   ix: &Index<'_>,
+   steps: &[Step],
+   regs: &[Regs],
+   cloned: usize,
+) -> Option<(usize, Reg)> {
+   const MOVE: usize = 4;
+   let (first, second) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
+   let Val::Stack(slot) = regs[cloned][usize::from(first)] else {
+      return None;
+   };
+   let copy = (cloned + 1..steps.len())
+      .find(|&at| flow::calls(&steps[at]) && regs[at][usize::from(second)] == Val::Stack(slot))?;
+   steps[copy.saturating_sub(MOVE)..copy]
+      .iter()
+      .rev()
+      .find_map(|step| {
+         match step.op {
+            Op::Move { dst, src } if dst == first && ix.isa.caller_saved() & 1 << src == 0 => {
+               Some((copy.saturating_sub(MOVE), src))
+            },
+            _ => None,
+         }
+      })
 }
 
 /// The argument registers `holds` says carry the value.
@@ -859,6 +912,15 @@ fn channel_lookup(ix: &Index<'_>, func: usize, entry: Reg, depth: usize) -> Opti
          .take_while(|step| step.writes & 1 << second == 0 || flow::calls(step))
          .any(flow::calls)
    };
+   let moved_on = |at: usize, reg: Reg| {
+      (at + 1..head.len().min(at + 4)).find(|&next| {
+         head[next].op
+            == Op::Move {
+               dst: second,
+               src: reg,
+            }
+      })
+   };
    let mut found = None;
    let mut deeper = Vec::new();
    let mut index = 0;
@@ -866,13 +928,15 @@ fn channel_lookup(ix: &Index<'_>, func: usize, entry: Reg, depth: usize) -> Opti
       let at = index;
       index += 1;
       match step.op {
+         // From build 101557 one branch forms the address in another register
+         // and moves it into the second argument.
          Op::Offset { reg, base, offset }
             if found.is_none()
-               && reg == second
                && base != ix.isa.sp()
                && holds(base)
                && (0x100..=0x300).contains(&offset)
-               && passed_on(at) =>
+               && (reg == second && passed_on(at)
+                  || moved_on(at, reg).is_some_and(passed_on)) =>
          {
             found = Some(offset);
          },

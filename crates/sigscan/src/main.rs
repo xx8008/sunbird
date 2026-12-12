@@ -401,7 +401,7 @@ fn check(
                layouts
                   .as_ref()
                   .map_err(|_| "needs the layouts".to_owned())
-                  .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
+                  .and_then(|l| locate::image::img_builders(ix, &l.div))
                   .map(|img| format!("{img:x?}"))
             });
             checks.report("icon names", || {
@@ -538,7 +538,7 @@ fn check(
                layouts
                   .as_ref()
                   .map_err(|_| "needs gpui layouts".to_owned())
-                  .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
+                  .and_then(|l| locate::image::img_builders(ix, &l.div))
                   .map(|img| format!("{img:x?}"))
             });
             checks.report("mouse down", || {

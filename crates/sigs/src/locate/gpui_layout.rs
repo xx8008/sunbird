@@ -13,6 +13,7 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
@@ -122,6 +123,9 @@ pub struct DivLayout {
    pub children:           usize,
    pub interactivity:      usize,
    pub interactivity_size: usize,
+   /// Where the boxed `Interactivity` keeps its base `StyleRefinement` box,
+   /// which `Div::style_mut` reads.
+   pub base_style:         usize,
 }
 
 /// `mana_gpui::components::switch::Switch`.
@@ -272,6 +276,28 @@ pub(crate) fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usi
    Some((usize::try_from(field).ok()?, copy.len))
 }
 
+/// The field `style_mut` loads from the `Interactivity` it reads at
+/// `self + interactivity`.
+fn base_style(ix: &Index<'_>, style_mut: usize, interactivity: usize) -> Option<usize> {
+   let this = ix.isa.arg(0)?;
+   let interactivity = isize::try_from(interactivity).ok()?;
+   let steps = ix.func(style_mut).ok()?.flat_steps();
+   steps.iter().enumerate().find_map(|(at, step)| {
+      let Op::Load { reg, base, offset, size: 8 } = step.op else {
+         return None;
+      };
+      if base != this || offset != interactivity {
+         return None;
+      }
+      steps[at + 1..].iter().find_map(|next| {
+         match next.op {
+            Op::Load { base, offset, size: 8, .. } if base == reg => usize::try_from(offset).ok(),
+            _ => None,
+         }
+      })
+   })
+}
+
 /// Where a `Switch` setter keeps its `Option<SharedString>`: it reads the tag
 /// byte (`movzx eax, byte [self + off]`, `ldrb w8, [x23, #off]!`) and checks it
 /// for `None` (`cmp al, 0xff`). Some monomorphizations wrap the setter of the
@@ -316,11 +342,74 @@ fn option_string_field(ix: &Index<'_>, setter: usize) -> Option<usize> {
       })
    };
    let func = ix.func(setter).ok()?;
-   tag_load(&func).or_else(|| {
-      func
-         .calls()
-         .into_iter()
-         .find_map(|callee| tag_load(&ix.func(callee).ok()?))
+   tag_load(&func)
+      .or_else(|| copied_string_field(ix, &func))
+      .or_else(|| {
+         func
+            .calls()
+            .into_iter()
+            .find_map(|callee| tag_load(&ix.func(callee).ok()?))
+      })
+}
+
+/// Where a setter `(out, self, &value)` copies the 24-byte value into `self`,
+/// read off the copy of its last word. 2.0.101557 drops the old description
+/// through an outlined call that takes the field's address, so no tag load is
+/// left to read. Windows arm64 spills both arguments to the frame, so a reload
+/// of a spilled argument counts as the argument.
+fn copied_string_field(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+   const VALUE: isize = 0x10_0000;
+   const LAST: isize = 0x10;
+   // arm64 returns through x8, so `self` is the first argument there.
+   let first = usize::from(ix.isa != Isa::Aarch64);
+   let this = ix.isa.arg(first)?;
+   let value = ix.isa.arg(first + 1)?;
+   let mut steps = seeded_steps(ix, func.flat_steps(), &[(this, 0), (value, VALUE)]);
+   let spilled = regs_of(ix, &steps);
+   let sp = ix.isa.sp();
+   let mut slots = HashMap::<isize, isize>::new();
+   for (at, step) in steps.iter_mut().enumerate() {
+      let frame = |base: Reg| match spilled[at][usize::from(base)] {
+         Val::Stack(slot) if slot < ARG / 2 => Some(slot),
+         _ => None,
+      };
+      match step.op {
+         Op::Store { value: Value::Reg(reg), base, offset, size: 8 } => {
+            if let (Some(slot), Val::Stack(seed)) = (frame(base), spilled[at][usize::from(reg)])
+               && seed >= ARG / 2
+            {
+               slots.insert(slot + offset, seed);
+            }
+         },
+         Op::Load { reg, base, offset, size: 8 } => {
+            if let (Some(slot), Val::Stack(now)) = (frame(base), spilled[at][usize::from(sp)])
+               && let Some(&seed) = slots.get(&(slot + offset))
+            {
+               step.op = Op::Offset { reg, base: sp, offset: seed - now };
+            }
+         },
+         _ => {},
+      }
+   }
+   let regs = regs_of(ix, &steps);
+   let at_seed = |at: usize, base: Reg, offset: isize| match regs[at][usize::from(base)] {
+      Val::Stack(seed) if seed >= ARG / 2 => Some(seed - ARG + offset),
+      _ => None,
+   };
+   steps.iter().enumerate().find_map(|(at, step)| {
+      let Op::Load { reg, base, offset, size: 8 } = step.op else {
+         return None;
+      };
+      if at_seed(at, base, offset) != Some(VALUE + LAST) {
+         return None;
+      }
+      steps[at + 1..].iter().enumerate().take(4).find_map(|(skip, next)| {
+         let Op::Store { value: Value::Reg(stored), base, offset, size: 8 } = next.op else {
+            return None;
+         };
+         let field = at_seed(at + 1 + skip, base, offset)? - LAST;
+         (stored == reg && (1..VALUE).contains(&field)).then(|| usize::try_from(field).ok())?
+      })
    })
 }
 
@@ -874,11 +963,17 @@ fn div_layout(ix: &Index<'_>, gpui: &Gpui) -> Found<DivLayout> {
       return Err("Div children or Interactivity sit past the Div".to_owned());
    }
    check(ix, "Div::new", gpui.div_new, div_size, &[interactivity])?;
+   let base_style = base_style(ix, gpui.div_style_mut, interactivity)
+      .ok_or("Div::style_mut no longer reads the base style box")?;
+   if base_style + 8 > interactivity_size {
+      return Err("the base style box sits past the Interactivity".to_owned());
+   }
    Ok(DivLayout {
       size: div_size,
       children,
       interactivity,
       interactivity_size,
+      base_style,
    })
 }
 

@@ -246,38 +246,36 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       ix.isa.arg(0).ok_or("no first argument register")?,
       ix.isa.arg(1).ok_or("no second argument register")?,
    );
-   let called = |func: &Func<'_>| {
-      func
-         .callers()
-         .iter()
-         .any(|caller| caller.start == render_row)
-   };
-   let loaders = ix.literal(b"\x0fmessage-edited-");
-   // Build 2383 reaches the builder only through its dispatch table, like the
-   // render itself, and 2.0.3 through a wrapper. The builder's helper loads
-   // the template too, so the builder is the loader no other loader calls.
-   let func = if loaders.iter().any(called) {
-      loaders.filter(called).one("message body builder")?
-   } else {
-      // From build 101557 the builder reaches its helper through a
-      // function in between.
-      const DEPTH: usize = 2;
-      let starts = loaders.iter().map(|func| func.start).collect::<Vec<_>>();
-      loaders
-         .filter(|func| {
-            let mut level = func.callers();
-            for _ in 0..DEPTH {
-               if level.iter().any(|caller| starts.contains(&caller.start)) {
-                  return false;
-               }
-               level = level.callers();
-            }
-            true
-         })
-         .one("message body builder")?
-   };
+   let func = body_builder(ix, render_row)?;
    let flat = func.flat_steps();
-   let head = &flat[..flat.len().min(HEAD)];
+   // From build 101557 Linux calls the body through a wrapper that packs its
+   // arguments, the message first and the config second, into one struct.
+   let packed = packed_args(ix, &func, &flat, config, HEAD);
+   // Each read is followed from where its register gets the argument.
+   let from = |at: usize| {
+      let next = flat
+         .iter()
+         .position(|step| step.at == at)
+         .map_or(0, |at| at + 1);
+      &flat[next..]
+   };
+   let (hooked, message_steps, message, config_steps, config) = match packed {
+      Some(Packed {
+         wrapper,
+         message: (message_at, message),
+         config: (config_at, config),
+      }) => {
+         (
+            wrapper.start,
+            from(message_at),
+            message,
+            from(config_at),
+            config,
+         )
+      },
+      None => (func.start, &flat[..], message, &flat[..], config),
+   };
+   let head = &message_steps[..message_steps.len().min(HEAD)];
 
    let mut message_id = None;
    flow::follow(ix.isa, &without_restores(ix.isa, head), message, |step, holds| {
@@ -302,7 +300,7 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    let mut stepped = [0_isize; 32];
    flow::follow(
       ix.isa,
-      &without_restores(ix.isa, &flat[..flat.len().min(BLOCK)]),
+      &without_restores(ix.isa, &config_steps[..config_steps.len().min(BLOCK)]),
       config,
       |step, holds| {
          if let Op::Offset { base, offset, .. } = step.op
@@ -327,10 +325,125 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       },
    );
    Ok(MessageBody {
-      func: func.start,
+      func: hooked,
       message_id,
       row_colors: row_colors.ok_or("message body colors not found")?,
    })
+}
+
+/// The loader of the `message-edited-` template that `render_row` calls.
+fn body_builder<'ix>(ix: &'ix Index<'_>, render_row: usize) -> Found<Func<'ix>> {
+   let called = |func: &Func<'_>| {
+      func
+         .callers()
+         .iter()
+         .any(|caller| caller.start == render_row)
+   };
+   let loaders = ix.literal(b"\x0fmessage-edited-");
+   // Build 2383 reaches the builder only through its dispatch table, like the
+   // render itself, and 2.0.3 through a wrapper. The builder's helper loads
+   // the template too, so the builder is the loader no other loader calls.
+   if loaders.iter().any(called) {
+      loaders.filter(called).one("message body builder")
+   } else {
+      // From build 101557 the builder reaches its helper through a
+      // function in between.
+      const DEPTH: usize = 2;
+      let starts = loaders.iter().map(|func| func.start).collect::<Vec<_>>();
+      loaders
+         .filter(|func| {
+            let mut level = func.callers();
+            for _ in 0..DEPTH {
+               if level.iter().any(|caller| starts.contains(&caller.start)) {
+                  return false;
+               }
+               level = level.callers();
+            }
+            true
+         })
+         .one("message body builder")
+   }
+}
+
+/// A wrapper packing the body's arguments into a struct, and where the body
+/// takes each back out, as the step's address and the register it loads.
+struct Packed<'ix> {
+   wrapper: Func<'ix>,
+   message: (usize, Reg),
+   config:  (usize, Reg),
+}
+
+/// [`Packed`] for `func`, when its one caller packs its arguments.
+fn packed_args<'ix>(
+   ix: &'ix Index<'_>,
+   func: &Func<'ix>,
+   flat: &[Step],
+   args: Reg,
+   head: usize,
+) -> Option<Packed<'ix>> {
+   let wrapper = func
+      .callers()
+      .one("")
+      .ok()
+      .filter(|wrapper| packs_args(ix, wrapper, func.start))?;
+   let unpacked = |field: isize| {
+      let mut at = None;
+      flow::follow(ix.isa, &flat[..flat.len().min(head)], args, |step, holds| {
+         if let Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } = step.op
+            && at.is_none()
+            && offset == field
+            && holds(base)
+         {
+            at = Some((step.at, reg));
+         }
+      });
+      at
+   };
+   Some(Packed {
+      wrapper,
+      message: unpacked(0)?,
+      config: unpacked(8)?,
+   })
+}
+
+/// Whether `wrapper` stores its first two arguments 8 bytes apart on its stack
+/// and hands their address to `inner` as its second argument.
+fn packs_args(ix: &Index<'_>, wrapper: &Func<'_>, inner: usize) -> bool {
+   let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return false;
+   };
+   let steps = wrapper.flat_steps();
+   let regs = crate::locate::regs_of(ix, &steps);
+   let stored = |arg: Reg, field: isize| {
+      steps.iter().zip(&regs).find_map(|(step, regs)| {
+         match step.op {
+            Op::Store {
+               value: Value::Reg(value),
+               base,
+               offset,
+               size: 8,
+            } if value == arg => {
+               match regs[usize::from(base)] {
+                  flow::Val::Stack(at) => Some(at + offset - field),
+                  _ => None,
+               }
+            },
+            _ => None,
+         }
+      })
+   };
+   let (Some(start), Some(next)) = (stored(first, 0), stored(second, 8)) else {
+      return false;
+   };
+   start == next
+      && steps.iter().zip(&regs).any(|(step, regs)| {
+         step.op == Op::Call(inner) && regs[usize::from(second)] == flow::Val::Stack(start)
+      })
 }
 
 /// `steps` without the loads and pops that put a register back from the slot

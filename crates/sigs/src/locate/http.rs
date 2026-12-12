@@ -1524,11 +1524,25 @@ pub fn transport_error(ix: &Index<'_>) -> Found<usize> {
          let Some(into) = into.filter(|_| message && length) else {
             return false;
          };
+         let builds_kind = |builder: &Func<'_>| {
+            let steps = seeded_steps(ix, builder.flat_steps(), &[(into, at)]);
+            let regs = regs_of(ix, &steps);
+            stores_kind(&steps, &regs, 0)
+         };
+         // 2.0.101557 tail-calls a builder shared by every kind, passing the kind.
+         let shared = |builder: &Func<'_>| {
+            builder.steps().iter().find_map(|step| {
+               match step.op {
+                  Op::Jump(target) if !(builder.start..builder.end).contains(&target) => {
+                     small(ix, target, 0x100)
+                  },
+                  _ => None,
+               }
+            })
+         };
          stores_kind(&steps, &regs, index + 1)
             || small(ix, builder, 0x100).is_some_and(|builder| {
-               let steps = seeded_steps(ix, builder.flat_steps(), &[(into, at)]);
-               let regs = regs_of(ix, &steps);
-               stores_kind(&steps, &regs, 0)
+               builds_kind(&builder) || shared(&builder).is_some_and(|shared| builds_kind(&shared))
             })
       });
       if built {

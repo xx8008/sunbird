@@ -410,10 +410,10 @@ pub static SCALE_FADE: Locator<ScaleFade> =
    Locator::new("scale_fade::scale_fade", |ix| scale_fade::scale_fade(ix));
 pub static FOLDER_GRID: Locator<locate::folder_icon::FolderGrid> =
    Locator::new("folder_icon::folder_grid", |ix| {
-      let interactivity = GPUI_LAYOUTS.get(ix)?.div.interactivity_size;
+      let div = GPUI_LAYOUTS.get(ix)?.div;
       // The name and arguments `gpui::locate_img` saves this under.
       let img = get("image::img_builders", || {
-         locate::image::img_builders(ix, interactivity)
+         locate::image::img_builders(ix, &div)
       })?;
       locate::folder_icon::folder_grid(ix, img.new)
    });
