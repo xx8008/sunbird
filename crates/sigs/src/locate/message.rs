@@ -52,24 +52,33 @@ pub struct MessageRow {
 pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
    const NEEDLE: &[u8] = b"\x10message-content-";
    let templates = ix.text(NEEDLE);
-   let helpers = ix.literal(NEEDLE);
+   // Flattened: arm64 ELF builds form the field address inside outlined
+   // stubs. From build 101557 another view formats an id copied to its own
+   // stack, which no field of a row or message holds.
+   let helpers = ix
+      .literal(NEEDLE)
+      .iter()
+      .filter_map(|helper| {
+         let steps = helper.flat_steps();
+         Some((*helper, formatted(ix, &steps, &templates)?, steps))
+      })
+      .collect::<Vec<_>>();
    if helpers.len() < 2 {
-      return Err(format!("{} message-content helpers", helpers.len()));
+      return Err(format!(
+         "{} message-content helpers format a field",
+         helpers.len()
+      ));
    }
    let common = helpers
       .iter()
-      .map(Func::callers)
+      .map(|(helper, ..)| helper.callers())
       .reduce(|common, parents| common.and(&parents))
       .ok_or("no message-content helper")?;
 
    let (mut row, mut message, mut inlined) = (None, None, None);
-   for helper in helpers.iter() {
-      // Flattened: arm64 ELF builds form the field address inside outlined
-      // stubs.
-      let steps = helper.flat_steps();
-      let id = formatted(ix, &steps, &templates)
-         .ok_or_else(|| format!("message-content helper {helper:?} formats no field"))?;
-      match (rc_deref(ix, &steps), row) {
+   for (helper, id, steps) in &helpers {
+      let id = *id;
+      match (rc_deref(ix, steps), row) {
          (Some(path), None) => {
             row = Some((id, path));
             inlined = Some(*helper);
@@ -250,13 +259,20 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    let func = if loaders.iter().any(called) {
       loaders.filter(called).one("message body builder")?
    } else {
+      // From build 101557 the builder reaches its helper through a
+      // function in between.
+      const DEPTH: usize = 2;
       let starts = loaders.iter().map(|func| func.start).collect::<Vec<_>>();
       loaders
          .filter(|func| {
-            func
-               .callers()
-               .iter()
-               .all(|caller| !starts.contains(&caller.start))
+            let mut level = func.callers();
+            for _ in 0..DEPTH {
+               if level.iter().any(|caller| starts.contains(&caller.start)) {
+                  return false;
+               }
+               level = level.callers();
+            }
+            true
          })
          .one("message body builder")?
    };

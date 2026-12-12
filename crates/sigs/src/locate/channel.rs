@@ -100,6 +100,10 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
       .flat_map(Func::callers)
       .chain(named.iter().copied())
       .collect::<Vec<_>>();
+   let target = [ix.isa.arg(2), ix.isa.arg(3)];
+   // Builds that inline `Entity::read` into the getter load the type name in
+   // the getter's own panic path, and its check branches.
+   let inlined = named.iter().filter(|func| func.size() <= SMALL * 2).copied();
    let mut widths = reads
       .iter()
       .flat_map(Func::callers)
@@ -108,22 +112,22 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
             && matches!(flat_calls(func)[..], [(_, read)] if reads.iter().any(|it| it.start == read))
             && straight(func)
       })
+      .chain(inlined)
+      .filter_map(|width| {
+         let (publishes, columns) = width
+            .callers()
+            .filter(|func| func.size() <= SMALL)
+            .into_iter()
+            .partition::<Vec<_>, _>(|func| passes_stack(ix, func, width.start, target));
+         match (&publishes[..], &columns[..]) {
+            ([publish], [column]) => Some((width, *publish, *column)),
+            _ => None,
+         }
+      })
       .collect::<Vec<_>>();
-   widths.sort_unstable_by_key(|func| func.start);
-   widths.dedup_by_key(|func| func.start);
-   let width = one("sidebar width getter", &widths)?;
-
-   let small = width
-      .callers()
-      .filter(|func| func.size() <= SMALL)
-      .into_iter()
-      .collect::<Vec<_>>();
-   let target = ix.isa.arg(2).ok_or("no third argument register")?;
-   let (publishes, columns) = small
-      .iter()
-      .partition::<Vec<_>, _>(|func| passes_stack(ix, func, width.start, target));
-   let publish = one("sidebar width publish", &publishes)?;
-   let column = one("sidebar column width", &columns)?;
+   widths.sort_unstable_by_key(|(width, ..)| width.start);
+   widths.dedup_by_key(|(width, ..)| width.start);
+   let (width, publish, column) = one("sidebar width getter", &widths)?;
    let rail = flat_calls(&column)
       .into_iter()
       .map(|(_, callee)| callee)
@@ -166,22 +170,26 @@ fn straight(func: &Func<'_>) -> bool {
          .any(|step| matches!(step.op, Op::Branch(_) | Op::Jump(_)))
 }
 
-/// Whether `func`'s first call past `width` gets a stack slot in `arg`.
-fn passes_stack(ix: &Index<'_>, func: &Func<'_>, width: usize, arg: Reg) -> bool {
+/// Whether a call past `width` in `func` gets a stack slot in its third or
+/// fourth argument.
+fn passes_stack(ix: &Index<'_>, func: &Func<'_>, width: usize, args: [Option<Reg>; 2]) -> bool {
    let steps = func.flat_steps();
    let mut past_width = false;
-   let mut passes = None;
+   let mut passes = false;
    flow::walk(ix.isa, &steps, |_, step, regs| {
       let Op::Call(callee) = step.op else {
          return;
       };
       if callee == width {
          past_width = true;
-      } else if past_width && passes.is_none() {
-         passes = Some(matches!(regs[usize::from(arg)], Val::Stack(_)));
+      } else if past_width {
+         passes |= args
+            .into_iter()
+            .flatten()
+            .any(|reg| matches!(regs.get(usize::from(reg)), Some(Val::Stack(_))));
       }
    });
-   passes == Some(true)
+   passes
 }
 
 /// The call after `publish`'s in `Workspace::render`, the function loading the

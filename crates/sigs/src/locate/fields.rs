@@ -166,7 +166,10 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
       .collect::<Vec<Func<'_>>>();
    rich.sort_unstable_by_key(|func| func.start);
    rich.dedup_by_key(|func| func.start);
-   let text_get = pick_text_get(ix, &rich)?;
+   let text_get = pick_text_get(ix, &rich, |text_get| {
+      entity_map_call(ix, text_get)
+         .is_some_and(|(_, get)| pick_set_value(ix, &rich, text_get, get).is_ok())
+   })?;
    let (app_entities, entity_map_get) =
       entity_map_call(ix, text_get).ok_or("App entity map offset not found in text_get")?;
    let set_value = pick_set_value(ix, &rich, text_get, entity_map_get)?;
@@ -565,8 +568,14 @@ fn weak_offset(ix: &Index<'_>, entity_downgrade: usize) -> Option<usize> {
 }
 
 /// The member of `rich` that at least three, and twice as many as the
-/// runner-up, other members call, among those opening like `text_get`.
-fn pick_text_get(ix: &Index<'_>, rich: &[Func<'_>]) -> Found<usize> {
+/// runner-up, other members call, among those opening like `text_get`. From
+/// build 101557 a getter of another state comes close, so without a clear
+/// winner it is the one candidate `set_value` calls as it reads the old text.
+fn pick_text_get(
+   ix: &Index<'_>,
+   rich: &[Func<'_>],
+   read_by_set_value: impl Fn(usize) -> bool,
+) -> Found<usize> {
    let members = rich
       .iter()
       .map(|func| func.start)
@@ -587,8 +596,16 @@ fn pick_text_get(ix: &Index<'_>, rich: &[Func<'_>]) -> Found<usize> {
    let ranked = caller_counts
       .into_iter()
       .filter(|&(_, count)| count >= 3)
-      .map(|(func, count)| (count, func));
-   clear_winner("FieldState text_get", ranked, 2)
+      .map(|(func, count)| (count, func))
+      .collect::<Vec<_>>();
+   clear_winner("FieldState text_get", ranked.iter().copied(), 2).or_else(|err| {
+      let read = ranked
+         .iter()
+         .map(|&(_, func)| func)
+         .filter(|&func| read_by_set_value(func))
+         .collect::<Vec<_>>();
+      only(read, "FieldState text_get set_value reads").map_err(|_| err)
+   })
 }
 
 /// `(entities, EntityMap::get)` when `func` opens like `text_get(out, field,

@@ -257,7 +257,6 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
 
    let func = ix
       .literal(b"privacy-loading")
-      .and(&ix.literal(b"notifications-loading"))
       .one("settings page loading ids load")?;
    // The hidden return pointer takes the first argument register on x86-64
    // and x8 on arm64, so `self` arrives second or first.
@@ -1394,18 +1393,35 @@ pub fn optimistic_delete_of<'ix>(ix: &'ix Index<'ix>) -> Found<OptimisticDelete>
 /// The Settings layer's render, `fn(sret: *mut AnyElement, layer, window, cx)`.
 ///
 /// The one function that loads both its `layer-trap-` focus-trap id and
-/// `settings-layer`. It draws above `Workspace::render_overlays`, so plugin
-/// modals opened over Settings go inside it.
+/// `settings-layer`, or on 2.0.101557 macOS x64 the `settings-layer` loader
+/// calling the focus trap's builder. It draws above
+/// `Workspace::render_overlays`, so plugin modals opened over Settings go
+/// inside it.
 pub fn settings_layer(ix: &Index<'_>) -> Found<usize> {
    const LAYER: &[u8] = b"settings-layer";
+   const TRAP: &[u8] = b"layer-trap-";
    let names_layer = |func: &Func<'_>| {
       func
          .loads()
          .into_iter()
          .any(|target| ix.image.read(target, LAYER.len()) == Some(LAYER))
    };
-   ix.literal(b"layer-trap-")
-      .filter(names_layer)
-      .one("settings layer render")
-      .map(|func| func.start)
+   let both = ix.literal(TRAP).filter(names_layer);
+   let render = if both.is_empty() {
+      let traps = ix
+         .literal(TRAP)
+         .iter()
+         .map(|func| func.start)
+         .collect::<Vec<_>>();
+      ix.literal(LAYER).filter(|func| {
+         names_layer(func)
+            && func
+               .calls()
+               .iter()
+               .any(|callee| traps.contains(callee))
+      })
+   } else {
+      both
+   };
+   render.one("settings layer render").map(|func| func.start)
 }
