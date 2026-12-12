@@ -854,20 +854,19 @@ pub const LOCATORS: &[Locator] = &[
       name:     "target context menus",
       families: DESKTOP,
       run:      |ix| {
-         if ix.isa == crate::index::Isa::Aarch64 {
-            Ok("arm64 not supported yet".to_owned())
-         } else {
-            let item = menu::message_context_menu(ix)?.layout.size;
-            // The runtime hooks whichever menus it finds, but a new build
-            // that loses one should still miss here.
-            let menus = menu::target_menus(ix, item)?;
-            for (what, menu) in
-               [("person", &menus.user), ("channel", &menus.channel), ("server", &menus.guild)]
-            {
-               menu.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
-            }
-            Ok(format!("{menus:x?}"))
+         if menu::linux_arm64(ix) {
+            return Ok("Linux arm64 not supported yet".to_owned());
          }
+         let item = menu::message_context_menu(ix)?.layout.size;
+         // The runtime hooks whichever menus it finds, but a new build
+         // that loses one should still miss here.
+         let menus = menu::target_menus(ix, item)?;
+         for (what, menu) in
+            [("person", &menus.user), ("channel", &menus.channel), ("server", &menus.guild)]
+         {
+            menu.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
+         }
+         Ok(format!("{menus:x?}"))
       },
    },
    Locator {

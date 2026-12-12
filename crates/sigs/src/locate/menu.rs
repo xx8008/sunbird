@@ -1052,7 +1052,8 @@ fn target_menu(ix: &Index<'_>, what: &str, ids: &[&[u8]]) -> Found<usize> {
 
 /// The step `build` ends on, reading the `Vec<MenuItem>` it filled: its
 /// length at `+0x10`, over the pointer and capacity, and walking items
-/// `item_size` apart.
+/// `item_size` apart. The `Vec`'s push reads the length too, and Windows on
+/// arm64 calls it from the builders directly, but only the push stores it.
 ///
 /// Windows compiles one step for all three menus. Linux compiles one per menu
 /// and reaches two of them through a thunk, so a builder calling no step
@@ -1092,7 +1093,13 @@ fn menu_rows(ix: &Index<'_>, build: usize, item_size: usize) -> Found<usize> {
                   _ => false,
                }
             });
-            reads_len && strides
+            let mut grows = false;
+            flow::follow(ix.isa, &head, vec, |step, holds| {
+               if matches!(step.op, Op::Store { base, offset: 0x10, size: 8, .. } if holds(base)) {
+                  grows = true;
+               }
+            });
+            reads_len && strides && !grows
          })
    };
    let mut calls = ix.func(build)?.calls();
@@ -1127,8 +1134,8 @@ fn menu_rows(ix: &Index<'_>, build: usize, item_size: usize) -> Found<usize> {
 /// builder calls.
 #[cfg(desktop_locators)]
 pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
-   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
-      return Err("target context menus are x86-64 only".to_owned());
+   if linux_arm64(ix) {
+      return Err("target context menus are not on Linux arm64 yet".to_owned());
    }
    let menu = |what: &str, ids: &[&[u8]]| {
       let build = target_menu(ix, what, ids)?;
@@ -1161,6 +1168,13 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
       (Err(user), Err(channel), Err(guild)) => Err(format!("{user}; {channel}; {guild}")),
       _ => Ok(menus),
    }
+}
+
+/// Linux arm64 2498 loads the channel menu's row ids in helpers reached
+/// through thunks, which [`builder_of`] does not follow.
+#[cfg(desktop_locators)]
+pub fn linux_arm64(ix: &Index<'_>) -> bool {
+   ix.isa == crate::index::Isa::Aarch64 && ix.image.format == phoenix_hook::image::Format::Elf
 }
 
 /// The server menu since 101056: rows of another item type, pushed one call
