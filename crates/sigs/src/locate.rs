@@ -1509,8 +1509,8 @@ pub const LOCATORS: &[Locator] = &[
          let found = user_panel::user_panels(ix)?;
          hookable(ix, found.render).map(|render| {
             format!(
-               "render {render}, wrap call {:#x} to {:#x}",
-               found.wrap, found.wrapper
+               "render {render} ({} args, {:?}), wrap call {:#x} to {:#x}",
+               found.args, found.anchor, found.wrap, found.wrapper
             )
          })
       },

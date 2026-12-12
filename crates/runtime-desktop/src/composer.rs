@@ -432,7 +432,7 @@ pub mod buttons {
       }
       if in_bar && id == ANCHOR {
          let _ = panic::catch_unwind(AssertUnwindSafe(|| join(out)));
-      } else if in_panel && id == crate::user_panel::ANCHOR {
+      } else if in_panel && crate::user_panel::is_anchor(id) {
          crate::user_panel::join(out);
       } else if in_panel && id == ACCOUNT_ANCHOR {
          let _ = panic::catch_unwind(AssertUnwindSafe(|| join_account(out)));
